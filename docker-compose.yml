@@ -1,0 +1,121 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    environment: &app-environment
+      APP_DATABASE_URL: postgresql+psycopg://aca:local-development@postgres:5432/aca
+      APP_ENV: production
+      APP_CREDENTIAL_KEYS: ${APP_CREDENTIAL_KEYS:-}
+      APP_WEBHOOK_SECRET: ${APP_WEBHOOK_SECRET:-}
+      APP_CORS_ORIGINS: '["http://localhost:5173"]'
+      APP_LLM_PROVIDER: ${APP_LLM_PROVIDER:-}
+      APP_LLM_BASE_URL: ${APP_LLM_BASE_URL:-https://api.deepseek.com}
+      APP_LLM_API_KEY: ${APP_LLM_API_KEY:-}
+      APP_LLM_MODEL: ${APP_LLM_MODEL:-deepseek-flash}
+      APP_EMBEDDING_PROVIDER: ${APP_EMBEDDING_PROVIDER:-}
+      APP_EMBEDDING_BASE_URL: ${APP_EMBEDDING_BASE_URL:-https://your-embedding-provider.example/v1}
+      APP_EMBEDDING_API_KEY: ${APP_EMBEDDING_API_KEY:-}
+      APP_EMBEDDING_MODEL: ${APP_EMBEDDING_MODEL:-your-embedding-model}
+      APP_OUTPUT_DIR: /app/data/output
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      APP_DASHSCOPE_BASE_URL: ${APP_DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}
+      APP_TTS_PROVIDER: ${APP_TTS_PROVIDER:-}
+      APP_TTS_MODEL: ${APP_TTS_MODEL:-qwen3-tts-flash}
+      APP_TTS_BASE_URL: ${APP_TTS_BASE_URL:-http://host.docker.internal:50000}
+      APP_TTS_API_KEY: ${APP_TTS_API_KEY:-}
+      APP_TTS_VOICE: ${APP_TTS_VOICE:-Cherry}
+      APP_TTS_LANGUAGE: ${APP_TTS_LANGUAGE:-Chinese}
+      APP_TTS_SAMPLE_RATE: ${APP_TTS_SAMPLE_RATE:-24000}
+      APP_VIDEO_PROVIDER: ${APP_VIDEO_PROVIDER:-}
+      APP_VIDEO_MODEL: ${APP_VIDEO_MODEL:-wan3.0-video-prime}
+      APP_VIDEO_RESOLUTION: ${APP_VIDEO_RESOLUTION:-480P}
+      APP_VIDEO_RATIO: ${APP_VIDEO_RATIO:-16:9}
+      APP_VIDEO_DURATION_SECONDS: ${APP_VIDEO_DURATION_SECONDS:-5}
+      APP_VIDEO_PROMPT_EXTEND: ${APP_VIDEO_PROMPT_EXTEND:-true}
+      APP_VIDEO_WATERMARK: ${APP_VIDEO_WATERMARK:-false}
+      APP_FFMPEG_BINARY: ffmpeg
+      APP_FFPROBE_BINARY: ffprobe
+      APP_BROKER_URL: redis://redis:6379/0
+      APP_RESULT_BACKEND: redis://redis:6379/1
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    volumes:
+      - artifacts:/app/data
+
+  scheduler:
+    build:
+      context: ./backend
+    command: python -m app.cli.scheduler
+    environment: *app-environment
+    volumes:
+      - artifacts:/app/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build:
+      context: ./backend
+    command: python -m app.cli.worker --concurrency 2
+    environment: *app-environment
+    volumes:
+      - artifacts:/app/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: ./frontend
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000/api/v1
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+
+  migrate:
+    build:
+      context: ./backend
+    command: python -m alembic upgrade head
+    environment: *app-environment
+    volumes:
+      - artifacts:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: aca
+      POSTGRES_PASSWORD: local-development
+      POSTGRES_DB: aca
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aca -d aca"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  postgres-data:
+  redis-data:
+  artifacts:

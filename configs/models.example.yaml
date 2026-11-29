@@ -1,0 +1,15 @@
+providers:
+  llm:
+    active: ""            # deepseek | openai_compatible；留空表示禁用
+    options: [deepseek, openai_compatible]
+  embedding:
+    active: ""            # openai_compatible；留空表示禁用
+    options: [openai_compatible]
+  tts:
+    active: ""            # dashscope | cosyvoice；留空表示禁用
+    model: qwen3-tts-flash
+    options: [dashscope, cosyvoice]
+  video:
+    active: ""            # dashscope | ffmpeg；留空表示禁用
+    model: wan3.0-video-prime
+    options: [dashscope, ffmpeg]

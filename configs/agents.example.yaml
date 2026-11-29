@@ -1,0 +1,15 @@
+workflow:
+  mode: mock
+  human_review_required: true
+
+agents:
+  planner:
+    provider: mock
+  rag:
+    provider: mock
+  writer:
+    provider: mock
+  tts:
+    provider: mock
+  video:
+    provider: mock

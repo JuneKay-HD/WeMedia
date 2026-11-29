@@ -1,0 +1,444 @@
+diff --git a/uploader/douyin_uploader/main.py b/uploader/douyin_uploader/main.py
+index f6ac2be..7bb6889 100644
+--- a/uploader/douyin_uploader/main.py
++++ b/uploader/douyin_uploader/main.py
+@@ -4,8 +4,11 @@ from datetime import datetime
+ import asyncio
+ import inspect
+ import os
++import re
+ import sys
++import time
+ from pathlib import Path
++from urllib.parse import urlsplit
+ 
+ from patchright.async_api import Page
+ from patchright.async_api import Playwright
+@@ -23,12 +26,65 @@ from utils.log import douyin_logger
+ 
+ DOUYIN_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
+ DOUYIN_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
++DOUYIN_UPLOAD_URL = "https://creator.douyin.com/creator-micro/content/upload"
+ 
+ 
+ def _msg(emoji: str, text: str) -> str:
+     return f"{emoji} {text}"
+ 
+ 
++def _browser_channel() -> str:
++    """Browser channel used for the Douyin session and upload.
++
++    ``chromium`` is Playwright's bundled build. Some Douyin upload failures
++    only reproduce there; ``msedge`` uses the installed Microsoft Edge
++    (Chromium-based) and keeps the same storage_state cookies. The desktop
++    runner selects it with ``SAU_BROWSER_CHANNEL=msedge``.
++    """
++    return os.environ.get("SAU_BROWSER_CHANNEL", "chromium").strip() or "chromium"
++
++
++def _network_debug_enabled() -> bool:
++    return os.environ.get("SAU_NETWORK_DEBUG", "").strip().lower() in {
++        "1",
++        "true",
++        "yes",
++        "on",
++    }
++
++
++def _manual_file_select_enabled() -> bool:
++    return os.environ.get("SAU_MANUAL_FILE_SELECT", "").strip().lower() in {
++        "1",
++        "true",
++        "yes",
++        "on",
++    }
++
++
++def _relax_csp_enabled() -> bool:
++    return os.environ.get("SAU_RELAX_CSP", "").strip().lower() in {
++        "1",
++        "true",
++        "yes",
++        "on",
++    }
++
++
++def _safe_url(url: str) -> str:
++    """Drop query strings; upload URLs carry signatures/tokens there."""
++    parts = urlsplit(url)
++    return f"{parts.scheme}://{parts.netloc}{parts.path}"
++
++
++def _redact_debug(text: str) -> str:
++    return re.sub(
++        r"(?i)(token|cookie|signature|authorization)=([^&\s]+)",
++        r"\1=[REDACTED]",
++        text,
++    )
++
++
+ async def _read_verify_code(code_file: str) -> str:
+     if os.path.exists(code_file):
+         with open(code_file, encoding="utf-8") as file_obj:
+@@ -114,7 +170,7 @@ async def cookie_auth(account_file):
+         return False
+ 
+     use_headless = os.environ.get("DOUYIN_COOKIE_AUTH_HEADLESS", "true").lower() in ("1", "true", "yes")
+-    launch_kwargs = {"headless": use_headless, "channel": "chromium", "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
++    launch_kwargs = {"headless": use_headless, "channel": _browser_channel(), "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
+     for _attempt in range(3):
+         async with async_playwright() as playwright:
+             browser = await playwright.chromium.launch(**launch_kwargs)
+@@ -276,7 +332,7 @@ async def douyin_cookie_gen(
+             context = browser.contexts[0] if browser.contexts else await browser.new_context()
+             should_close_context = False
+         else:
+-            browser = await playwright.chromium.launch(headless=headless, channel="chromium")
++            browser = await playwright.chromium.launch(headless=headless, channel=_browser_channel())
+             context = await browser.new_context()
+             should_close_context = True
+         context = await set_init_script(context)
+@@ -789,8 +845,8 @@ class DouYinVideo(DouYinBaseUploader):
+             self.thumbnail_portrait_path = str(self.validate_image_file(self.thumbnail_portrait_path))
+ 
+     async def handle_upload_error(self, page):
+-        douyin_logger.warning(_msg("😵", "视频上传摔了一跤，小人马上重新上传"))
+-        await page.locator('div.progress-div [class^="upload-btn-input"]').set_input_files(self.file_path)
++        douyin_logger.warning(_msg("😵", "视频上传摔了一跤，重置上传页后重新上传"))
++        await self._restart_upload(page)
+ 
+     async def handle_auto_video_cover(self, page):
+         if await page.get_by_text("请设置封面后再发布").first.is_visible():
+@@ -968,39 +1024,66 @@ class DouYinVideo(DouYinBaseUploader):
+             douyin_logger.warning(_msg("⚠️", "封面弹窗未能关闭，可能挡住自主声明/发布"))
+ 
+ 
+-    async def upload(self, playwright: Playwright) -> None:
+-        douyin_logger.info(_msg("🧍", "小人先检查 cookie、视频文件、封面和发布时间"))
+-        await self.validate_upload_args()
+-        douyin_logger.info(_msg("🥳", "上传前检查通过"))
++    async def _choose_video_file(self, page: Page) -> None:
++        """Choose the video through the visible 上传视频 entry.
+ 
+-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
+-        context = await browser.new_context(
+-            storage_state=f"{self.account_file}",
+-            permissions=["geolocation"],
+-        )
+-        context = await set_init_script(context)
++        On the version_2 upload page, writing the file straight into a hidden
++        input can leave the page's video parser uninitialised: the DOM has the
++        file, but the page never starts the upload/parse pipeline and reports
++        上传失败 after its timeout. Clicking the visible entry goes through the
++        page's own initialisation path, so prefer its file chooser and keep the
++        direct-input path only as a fallback.
++        """
++        upload_entry = page.get_by_role("button", name="上传视频", exact=True).first
++        try:
++            # 页面是异步渲染的：刚进入 upload 页时按钮可能还没挂载。
++            # 之前只查一次 count()，在 2 秒时偶发为 0，随即静默走了
++            # 隐藏 input 的旧路径，导致解析器没有初始化。
++            await upload_entry.wait_for(state="visible", timeout=15000)
++        except Exception:
++            upload_entry = page.get_by_text("上传视频", exact=True).first
++            try:
++                await upload_entry.wait_for(state="visible", timeout=5000)
++            except Exception:
++                upload_entry = page.locator("input.upload-btn-input").first
++                if not await upload_entry.count():
++                    upload_entry = None
+ 
+-        page = await context.new_page()
+-        await page.goto("https://creator.douyin.com/creator-micro/content/upload", wait_until="domcontentloaded", timeout=90000)
+-        douyin_logger.info(_msg("🏃", f"小人开始搬运视频: {self.title}.mp4"))
+-        douyin_logger.info(_msg("🧭", "小人正在赶往上传主页"))
+-        await page.wait_for_url("https://creator.douyin.com/creator-micro/content/upload", timeout=90000)
++        if upload_entry is not None and await upload_entry.count():
++            try:
++                async with page.expect_file_chooser(timeout=10000) as chooser_info:
++                    await upload_entry.click(force=True)
++                chooser = await chooser_info.value
++                await chooser.set_files(self.file_path)
++                douyin_logger.info(_msg("🥳", "已通过“上传视频”入口选择文件"))
++                return
++            except Exception as exc:
++                douyin_logger.warning(
++                    _msg("⚠️", f"“上传视频”入口未直接打开文件选择器，改用输入框: {exc}")
++                )
+ 
+-        # ── 进入页面后可能弹身份验证（短信验证码）或被踢到登录页 ──
+-        await page.wait_for_timeout(2000)
++        if upload_entry is None:
++            douyin_logger.warning(
++                _msg("⚠️", "未找到可见的“上传视频”入口，改用视频输入框")
++            )
+ 
+-        # 确认已经在上传页（非登录页），再找上传 input
+-        # 用更精确的选择器避免匹配到登录表单的 input
+-        upload_input = page.locator("input.upload-btn-input, div[class^='container'] input[accept]").first
++        # 兜底：直接写入文件输入框。优先 video 类型的 input，避免误选图片
++        # 或登录页的 input。
++        upload_input = page.locator(
++            "input.upload-btn-input, div[class^='container'] input[accept*='video']"
++        ).first
+         if not await upload_input.count():
+-            # 兜底：排除登录页的 input
+-            upload_input = page.locator("div[class^='container'] input[type='file'], div[class^='container'] input.upload-input").first
++            upload_input = page.locator(
++                "div[class^='container'] input[type='file'], "
++                "div[class^='container'] input.upload-input"
++            ).first
+         if not await upload_input.count():
+-            # 最终兜底
+             upload_input = page.locator("div[class^='container'] input").first
+         await upload_input.wait_for(state="attached", timeout=60000)
+         await upload_input.set_input_files(self.file_path)
+ 
++    async def _wait_for_publish_page(self, page: Page, *, timeout: float = 180) -> None:
++        deadline = asyncio.get_running_loop().time() + timeout
+         while True:
+             try:
+                 await page.wait_for_url(
+@@ -1008,7 +1091,7 @@ class DouYinVideo(DouYinBaseUploader):
+                     timeout=3000,
+                 )
+                 douyin_logger.info(_msg("🥳", "已经进入 version_1 发布页面"))
+-                break
++                return
+             except Exception:
+                 try:
+                     await page.wait_for_url(
+@@ -1016,16 +1099,177 @@ class DouYinVideo(DouYinBaseUploader):
+                         timeout=3000,
+                     )
+                     douyin_logger.info(_msg("🥳", "已经进入 version_2 发布页面"))
+-                    break
++                    return
+                 except Exception:
++                    if asyncio.get_running_loop().time() > deadline:
++                        raise RuntimeError("上传文件后 180 秒内未进入发布页面")
+                     douyin_logger.debug(_msg("🧍", "还没进到视频发布页面，小人继续等一会"))
+                     await asyncio.sleep(0.5)
+ 
++    async def _fill_publish_form(self, page: Page) -> None:
+         await asyncio.sleep(1)
+         douyin_logger.info(_msg("✍️", "小人开始填标题、描述和话题"))
+         await self.fill_title_and_description(page, self.title, self.desc, self.tags)
+         douyin_logger.info(_msg("🏷️", f"小人一共贴了 {len(self.tags)} 个话题"))
+ 
++    async def _select_file_interactively(self, page: Page) -> None:
++        if self.headless:
++            raise RuntimeError("SAU_MANUAL_FILE_SELECT=1 需要可见浏览器（--headed）")
++        douyin_logger.warning(
++            _msg(
++                "🖐️",
++                "请在浏览器中点击“上传视频”并选择文件: "
++                f"{self.file_path}",
++            )
++        )
++        await self._wait_for_publish_page(page, timeout=600)
++
++    async def _restart_upload(self, page: Page) -> None:
++        """Reset the upload component by reopening the upload page.
++
++        After a failed upload, re-setting the file on the same page does not
++        clear the broken upload state: the component keeps failing until the
++        page is replaced. Operators observed that going back to the previous
++        page and selecting the same file parses successfully. Reopening the
++        URL is the automated equivalent, and the publish form is filled again
++        for the newly rendered publish page.
++        """
++        douyin_logger.warning(_msg("🔄", "重新打开上传页，重置上传组件后重试"))
++        await page.goto(DOUYIN_UPLOAD_URL, wait_until="domcontentloaded", timeout=90000)
++        await page.wait_for_url(DOUYIN_UPLOAD_URL, timeout=90000)
++        await page.wait_for_timeout(2000)
++        if _manual_file_select_enabled():
++            await self._select_file_interactively(page)
++        else:
++            await self._choose_video_file(page)
++            await self._wait_for_publish_page(page)
++        await self._fill_publish_form(page)
++
++    async def _install_csp_relaxation(self, page: Page) -> None:
++        """Allow the page's blob workers when Douyin's CSP omits worker-src.
++
++        The uploader logs repeated ``Creating a worker from blob: ... violates
++        Content Security Policy`` errors. Douyin's CSP has no ``worker-src``
++        and its ``script-src`` fallback has no ``blob:``, so the upload SDK's
++        worker can be blocked. This narrow relaxation adds only ``blob:`` to
++        the existing script-src and an explicit worker-src; it does not add
++        unsafe-inline. It is opt-in for diagnosis and can be removed once the
++        page serves a working CSP.
++        """
++        if not _relax_csp_enabled():
++            return
++
++        async def handler(route):
++            if route.request.resource_type != "document":
++                await route.fallback()
++                return
++            try:
++                response = await route.fetch()
++                headers = dict(response.headers)
++                csp = headers.get("content-security-policy", "")
++                if csp:
++                    relaxed = re.sub(
++                        r"(script-src[^;]*)",
++                        r"\1 blob:",
++                        csp,
++                        count=1,
++                    )
++                    relaxed += "; worker-src 'self' blob:"
++                    headers["content-security-policy"] = relaxed
++                    douyin_logger.info(
++                        _msg("🔓", "已放宽页面 CSP：允许 blob Worker")
++                    )
++                await route.fulfill(response=response, headers=headers)
++            except Exception:
++                await route.fallback()
++
++        await page.route("**/*", handler)
++
++    def _attach_network_debug(self, page: Page) -> None:
++        if not _network_debug_enabled():
++            return
++
++        def on_request_failed(request):
++            douyin_logger.warning(
++                _msg(
++                    "🌐",
++                    f"请求失败 {request.method} {_safe_url(request.url)} "
++                    f"{(request.failure or '')[:200]}",
++                )
++            )
++
++        def on_response(response):
++            parts = urlsplit(response.url)
++            path = parts.path.lower()
++            host = parts.netloc.lower()
++            if (
++                response.status >= 400
++                or "upload" in path
++                or "vod" in host
++                or "aweme" in path
++            ):
++                douyin_logger.info(
++                    _msg(
++                        "🌐",
++                        f"响应 {response.status} {response.request.method} "
++                        f"{_safe_url(response.url)}",
++                    )
++                )
++
++        def on_console(message):
++            if message.type in {"error", "warning"}:
++                douyin_logger.warning(
++                    _msg(
++                        "🖥️",
++                        f"console {message.type}: "
++                        f"{_redact_debug(message.text)[:400]}",
++                    )
++                )
++
++        page.on("requestfailed", on_request_failed)
++        page.on("response", on_response)
++        page.on("console", on_console)
++        douyin_logger.info(_msg("🔎", "网络/控制台诊断已开启"))
++
++    async def upload(self, playwright: Playwright) -> None:
++        douyin_logger.info(_msg("🧍", "小人先检查 cookie、视频文件、封面和发布时间"))
++        await self.validate_upload_args()
++        douyin_logger.info(_msg("🥳", "上传前检查通过"))
++
++        browser = await playwright.chromium.launch(headless=self.headless, channel=_browser_channel(), args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
++        context = await browser.new_context(
++            storage_state=f"{self.account_file}",
++            permissions=["geolocation"],
++        )
++        context = await set_init_script(context)
++
++        page = await context.new_page()
++        await self._install_csp_relaxation(page)
++        self._attach_network_debug(page)
++        await page.goto(DOUYIN_UPLOAD_URL, wait_until="domcontentloaded", timeout=90000)
++        douyin_logger.info(
++            _msg(
++                "🏃",
++                f"小人开始搬运视频: {Path(self.file_path).name} "
++                f"| 发布标题: {self.title}",
++            )
++        )
++        douyin_logger.info(_msg("🧭", "小人正在赶往上传主页"))
++        await page.wait_for_url(DOUYIN_UPLOAD_URL, timeout=90000)
++
++        # ── 进入页面后可能弹身份验证（短信验证码）或被踢到登录页 ──
++        await page.wait_for_timeout(2000)
++
++        # 确认已经在上传页（非登录页），再从可见的“上传视频”入口选文件。
++        # 直接写隐藏 input 不会触发页面的视频解析器初始化。
++        if _manual_file_select_enabled():
++            await self._select_file_interactively(page)
++        else:
++            await self._choose_video_file(page)
++            await self._wait_for_publish_page(page)
++        await self._fill_publish_form(page)
++
++        upload_failures = 0
+         while True:
+             try:
+                 number = await page.locator('[class^="long-card"] div:has-text("重新上传")').count()
+@@ -1033,10 +1277,44 @@ class DouYinVideo(DouYinBaseUploader):
+                     douyin_logger.success(_msg("🥳", "视频已经传完啦"))
+                     break
+                 douyin_logger.info(_msg("🏃", "小人正在努力上传视频"))
++                if _network_debug_enabled():
++                    try:
++                        progress = page.locator("div.progress-div").first
++                        if await progress.count():
++                            progress_text = (await progress.inner_text()).strip()
++                            if progress_text:
++                                douyin_logger.info(
++                                    _msg("📈", f"上传进度: {progress_text[:200]}")
++                                )
++                    except Exception:
++                        pass
+                 await asyncio.sleep(2)
+                 if await page.locator('div.progress-div > div:has-text("上传失败")').count():
+-                    douyin_logger.error(_msg("😵", "检测到上传失败，小人准备重试"))
++                    upload_failures += 1
++                    if upload_failures > 3:
++                        raise RuntimeError(
++                            "视频上传连续失败 3 次；已停止自动重试，"
++                            "请检查网络或在官方页面手动上传"
++                        )
++                    douyin_logger.error(
++                        _msg("😵", f"检测到上传失败，重置上传页后重试（第{upload_failures}次）")
++                    )
++                    if _network_debug_enabled():
++                        try:
++                            shot = (
++                                Path(BASE_DIR)
++                                / "logs"
++                                / f"douyin-upload-failure-{int(time.time())}.png"
++                            )
++                            await page.screenshot(path=str(shot), full_page=True)
++                            douyin_logger.warning(
++                                _msg("📸", f"上传失败截图: {shot}")
++                            )
++                        except Exception:
++                            pass
+                     await self.handle_upload_error(page)
++            except RuntimeError:
++                raise
+             except Exception:
+                 douyin_logger.debug(_msg("🧍", "小人还在等视频上传完成"))
+                 await asyncio.sleep(2)
+@@ -1232,7 +1510,7 @@ class DouYinNote(DouYinBaseUploader):
+         await self.validate_upload_args()
+         douyin_logger.info(_msg("🥳", "图文上传前检查通过"))
+ 
+-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
++        browser = await playwright.chromium.launch(headless=self.headless, channel=_browser_channel(), args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
+         context = await browser.new_context(
+             storage_state=f"{self.account_file}",
+             permissions=["geolocation"],

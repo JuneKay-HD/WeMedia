@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+.local/
+
+# Local coding assistants
+/.claude/
+/.serena/
+/CLAUDE.md
+
+# Runtime data
+.env
+.env.*
+!.env.example
+data/output/
+/data/knowledge/**
+!/data/knowledge/**/
+!/data/knowledge/**/.gitkeep
+/Video_draft/
+/test/artifacts/
+*.log
+*.tmp
+*.bak
+.coverage
+coverage.xml
+htmlcov/
+frontend/coverage/
+frontend/playwright-report/
+frontend/test-results/
+/release-repo/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
